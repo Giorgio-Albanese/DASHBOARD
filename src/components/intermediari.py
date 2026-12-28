@@ -1,3 +1,4 @@
+from datetime import date
 import io
 import re
 import traceback
@@ -18,6 +19,8 @@ def render_report_intermediari(conn):
 
   if "zip_buffer_intermediari" not in st.session_state:
     st.session_state["zip_buffer_intermediari"] = None
+  if "avviso_intermediari" not in st.session_state:
+    st.session_state["avviso_intermediari"] = None
 
   contatti_file = st.file_uploader(
       "Carica il file Contatti.xlsx", type=["xlsx"], key="uploader_contatti"
@@ -35,6 +38,17 @@ def render_report_intermediari(conn):
           .str.upper()
           .str.replace(r"\s+", " ", regex=True)
           .str.strip()
+      )
+      # Stessa regola applicata al DB nella query: ogni variante di IBL
+      # confluisce in un unico nome
+      contatti_df.loc[
+          contatti_df["Finanziaria_Clean"].str.contains(
+              r"\bI\.?B\.?L\b|ISTITUTO BANCARIO DEL LAVORO"
+          ),
+          "Finanziaria_Clean",
+      ] = "IBL ISTITUTO BANCARIO DEL LAVORO"
+      contatti_df = contatti_df.drop_duplicates(
+          ["Finanziaria_Clean", "Intermediario"]
       )
     except Exception as e:
       st.error(f"Errore nella lettura del file Contatti: {e}")
@@ -86,6 +100,7 @@ def render_report_intermediari(conn):
           ).fetchall()
 
           conn.register("contatti_input", contatti_df)
+          anno_corrente = date.today().year
 
           # Query con estrazione dell'anno super-robusta (gestisce DD/MM/YYYY, YYYY-MM-DD e Timestamp)
           query_aggregata = f"""
@@ -124,7 +139,7 @@ def render_report_intermediari(conn):
                         FROM {table_name}
                     ),
                     filtered AS (
-                        SELECT * FROM cleaned WHERE Anno IS NOT NULL AND Anno BETWEEN 2018 AND 2026
+                        SELECT * FROM cleaned WHERE Anno IS NOT NULL AND Anno BETWEEN 2018 AND {anno_corrente}
                     ),
                     aggregated AS (
                         SELECT 
@@ -170,7 +185,6 @@ def render_report_intermediari(conn):
             return
 
           match_count = df_int["Intermediario"].notna().sum()
-        #   total_rows = len(df_int)
 
           if match_count == 0:
             st.error(
@@ -181,11 +195,25 @@ def render_report_intermediari(conn):
             st.info("Ecco le chiavi di finanziaria estratte dal database:")
             st.write(df_int["FINANZIARIA"].unique())
             return
-        #   else:
-        #     st.success(
-        #         f"Trovate {match_count} corrispondenze su {total_rows} righe"
-        #         " aggregate."
-        #     )
+
+          # Finanziarie escluse dai report perché senza corrispondenza
+          no_contatto = sorted(
+              df_int.loc[df_int["Intermediario"].isna(), "FINANZIARIA"]
+              .dropna()
+              .unique()
+          )
+          no_db = sorted(
+              set(contatti_df["Finanziaria_Clean"]) - set(df_int["FINANZIARIA"])
+          )
+          avviso = None
+          if no_contatto or no_db:
+            avviso = (
+                "**Finanziarie escluse dai report**\n\n"
+                "Nel DB ma non nei contatti:"
+                f" {', '.join(no_contatto) or 'nessuna'}\n\n"
+                "Nei contatti ma non nel DB:"
+                f" {', '.join(no_db) or 'nessuna'}"
+            )
 
           df_int["Premi_netto_est"] = (
               df_int["Premi_netto"]
@@ -196,7 +224,7 @@ def render_report_intermediari(conn):
           df_int["Premi"] = np.maximum(1, df_int["Premi_netto_est"])
           df_int["Sinistri_attesi"] = (
               10
-              / np.maximum(1, np.minimum(10, 2026 - df_int["Anno"]))
+              / np.maximum(1, np.minimum(10, anno_corrente - df_int["Anno"]))
               * df_int["Sinistri"]
           )
           df_int["LR_netto"] = df_int["Sinistri"] / df_int["Premi"]
@@ -267,6 +295,7 @@ def render_report_intermediari(conn):
 
           zip_buffer.seek(0)
           st.session_state["zip_buffer_intermediari"] = zip_buffer
+          st.session_state["avviso_intermediari"] = avviso
           st.success("Tutti i report per intermediario sono stati generati!")
 
       except Exception as e:
@@ -279,6 +308,8 @@ def render_report_intermediari(conn):
 
   if st.session_state["zip_buffer_intermediari"] is not None:
     st.markdown("---")
+    if st.session_state["avviso_intermediari"]:
+      st.warning(st.session_state["avviso_intermediari"], icon="⚠️")
     st.download_button(
         label="📦 Scarica Archivio ZIP (Report Intermediari)",
         data=st.session_state["zip_buffer_intermediari"],
